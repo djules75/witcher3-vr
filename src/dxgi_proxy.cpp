@@ -286,8 +286,15 @@ bool taau_stereo_route_active() {
 }
 
 bool taau_drop_diagnostics_active() {
+    // [DIAG:PACING-ANY-BACKEND 1/2] This telemetry measures the XR frame
+    // lifecycle and Present cadence, neither of which is TAAU-specific, but
+    // it used to be gated on the TAAU backend so a DLSS or No AA session
+    // could never capture its own pacing. Gate it on the stereo transport
+    // alone. Every consumer is a timing scope or a log line, so widening it
+    // collects more measurements without changing any render path, and the
+    // TAAU-only records simply never execute on the other backends.
     return g_config.taau_drop_diagnostics &&
-        taau_stereo_route_active();
+        (g_config.openxr_mode == 3 || g_config.openxr_mode == 4);
 }
 
 bool reverse_diagnostic_hooks_requested() {
@@ -3419,22 +3426,32 @@ void install_command_list_hooks();
 void install_streamline_resource_barrier_probe();
 bool reverse_enabled();
 
+// [PERF:LOG-FILE-HANDLE 1/1] A diagnostic has to observe the frame without
+// reshaping it. Re-deriving the path and reopening plus closing the file for
+// every record turned each line into a synchronous filesystem metadata
+// operation, taken while holding this mutex, so the frames that emit a burst
+// of records paid a periodic cost that the capture then blamed on the
+// renderer. Hold the handle open and flush per line instead: the bytes still
+// reach the OS on every line, so a crashed process keeps its log tail.
 void write_log_line_v(const char* fmt, va_list args) {
     std::scoped_lock lock{g_log_mutex};
 
-    char module_path[MAX_PATH]{};
-    GetModuleFileNameA(nullptr, module_path, sizeof(module_path));
+    static FILE* file{};
+    if (file == nullptr) {
+        char module_path[MAX_PATH]{};
+        GetModuleFileNameA(nullptr, module_path, sizeof(module_path));
 
-    char* slash = strrchr(module_path, '\\');
-    if (slash != nullptr) {
-        slash[1] = '\0';
-    }
+        char* slash = strrchr(module_path, '\\');
+        if (slash != nullptr) {
+            slash[1] = '\0';
+        }
 
-    strcat_s(module_path, "witcher3vr.log");
+        strcat_s(module_path, "witcher3vr.log");
 
-    FILE* file{};
-    if (fopen_s(&file, module_path, "a") != 0 || file == nullptr) {
-        return;
+        if (fopen_s(&file, module_path, "a") != 0 || file == nullptr) {
+            file = nullptr;
+            return;
+        }
     }
 
     SYSTEMTIME st{};
@@ -3443,7 +3460,7 @@ void write_log_line_v(const char* fmt, va_list args) {
     vfprintf(file, fmt, args);
 
     fprintf(file, "\n");
-    fclose(file);
+    fflush(file);
 }
 
 void log_line(const char* fmt, ...) {
@@ -30475,8 +30492,14 @@ HRESULT STDMETHODCALLTYPE hook_present(IDXGISwapChain* swapchain, UINT sync_inte
             static_cast<unsigned long long>(phase_calls[kDlssCpuXrGpuWait]),
             phase_avg_ms[kDlssCpuXrGpuWait], phase_max_ms[kDlssCpuXrGpuWait]);
     }
+    // [DIAG:PACING-ANY-BACKEND 2/2] The outside/hook split is the one record
+    // that says whether a frame is spent in REDengine or in this proxy, and
+    // it was restricted to mode 4, which the launcher never selects. Mode 3
+    // publishes the same accepted pair id from update_packed_eye_cache(), so
+    // the profile is equally meaningful there and is now reachable for the
+    // stereo modes users actually run.
     const bool phase_profile_active = phase_profile_requested &&
-        g_config.openxr_mode == 4 &&
+        (g_config.openxr_mode == 3 || g_config.openxr_mode == 4) &&
         g_engine_dual_render_active.load(std::memory_order_relaxed) &&
         g_packed_accepted_pair_id >=
             (taau_drop_profile_requested ? 30 : 300);
