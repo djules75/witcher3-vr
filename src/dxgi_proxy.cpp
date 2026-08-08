@@ -7530,6 +7530,28 @@ HRESULT STDMETHODCALLTYPE hook_create_compute_pipeline_state(
     return hr;
 }
 
+// [PERF:DESCRIPTOR-INCREMENT-CACHE 1/3] The handle increment is a fixed
+// property of the device and heap type, but the descriptor copy hooks below
+// run on every dynamic table the engine builds, so asking the runtime for it
+// per call is pure repeated work. Racing threads can only ever store the same
+// value here.
+UINT cached_descriptor_increment(
+    ID3D12Device* device, D3D12_DESCRIPTOR_HEAP_TYPE type) {
+    if (device == nullptr || type < 0 ||
+        type >= D3D12_DESCRIPTOR_HEAP_TYPE_NUM_TYPES) {
+        return 0;
+    }
+    static std::atomic<UINT>
+        cached[D3D12_DESCRIPTOR_HEAP_TYPE_NUM_TYPES]{};
+    auto& slot = cached[static_cast<size_t>(type)];
+    UINT increment = slot.load(std::memory_order_relaxed);
+    if (increment == 0) {
+        increment = device->GetDescriptorHandleIncrementSize(type);
+        slot.store(increment, std::memory_order_relaxed);
+    }
+    return increment;
+}
+
 void STDMETHODCALLTYPE hook_copy_descriptors(
     ID3D12Device* device,
     UINT num_dest_descriptor_ranges,
@@ -7560,7 +7582,9 @@ void STDMETHODCALLTYPE hook_copy_descriptors(
         return;
     }
 
-    const auto increment = device->GetDescriptorHandleIncrementSize(descriptor_heaps_type);
+    // [PERF:DESCRIPTOR-INCREMENT-CACHE 2/3]
+    const auto increment =
+        cached_descriptor_increment(device, descriptor_heaps_type);
     UINT dest_range = 0;
     UINT src_range = 0;
     UINT dest_index = 0;
@@ -7621,7 +7645,9 @@ void STDMETHODCALLTYPE hook_copy_descriptors_simple(
         return;
     }
 
-    const auto increment = device->GetDescriptorHandleIncrementSize(descriptor_heaps_type);
+    // [PERF:DESCRIPTOR-INCREMENT-CACHE 3/3]
+    const auto increment =
+        cached_descriptor_increment(device, descriptor_heaps_type);
     const bool full_metadata = taau_metadata_hooks_needed();
     std::unique_lock<std::mutex> lock{g_reverse_mutex, std::defer_lock};
     if (full_metadata) {
