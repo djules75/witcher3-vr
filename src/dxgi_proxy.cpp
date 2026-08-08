@@ -563,7 +563,17 @@ XrEyeSwapchain g_xr_eye_swapchains[2]{};
 XrEyeSwapchain g_xr_hud_swapchain{};
 ID3D12DescriptorHeap* g_xr_rtv_heap{};
 UINT g_xr_rtv_increment{};
-ID3D12CommandAllocator* g_xr_command_allocator{};
+// [FIX:XR-ALLOCATOR-PIPELINING 1/4] One allocator forced every frame to drain
+// the whole queue before it could be reset, because that reset is a CPU-side
+// write to memory the GPU still reads. Rotating through a few allocators lets
+// a frame reset one the GPU finished with while later work is still in
+// flight. Cross-frame GPU hazards need no extra waiting: every list here is
+// submitted to the single game queue, which executes them in submission
+// order.
+constexpr size_t kXrCommandAllocatorCount = 3;
+ID3D12CommandAllocator* g_xr_command_allocators[kXrCommandAllocatorCount]{};
+uint64_t g_xr_command_allocator_fences[kXrCommandAllocatorCount]{};
+size_t g_xr_command_allocator_index{};
 std::vector<uint64_t> g_xr_hud_fence_values{};
 ID3D12GraphicsCommandList* g_xr_command_list{};
 ID3D12Fence* g_xr_fence{};
@@ -24909,6 +24919,29 @@ void wait_for_xr_gpu() {
     }
 }
 
+// [FIX:XR-ALLOCATOR-PIPELINING 3/4] Wait only for the submission that last
+// used this allocator, instead of signalling a fresh value and draining
+// everything the game has queued. Frames the GPU already finished with cost
+// nothing here.
+bool wait_for_xr_command_allocator(size_t index) {
+    // Feeds the previously unpopulated allocator_wait_ms field in the TAAU
+    // drop-spike record, so a capture shows directly whether this rotation
+    // still blocks or has become free.
+    TaauDropFrameScope taau_scope{g_taau_drop_frame_timing.allocator_wait_ms};
+    if (g_xr_fence == nullptr || g_xr_fence_event == nullptr ||
+        index >= kXrCommandAllocatorCount) {
+        return false;
+    }
+    const uint64_t value = g_xr_command_allocator_fences[index];
+    if (value == 0 || g_xr_fence->GetCompletedValue() >= value) {
+        return true;
+    }
+    if (FAILED(g_xr_fence->SetEventOnCompletion(value, g_xr_fence_event))) {
+        return false;
+    }
+    return WaitForSingleObject(g_xr_fence_event, 1000) == WAIT_OBJECT_0;
+}
+
 bool wait_for_xr_hud_slot(uint32_t image_index) {
     if (g_xr_fence == nullptr || g_xr_fence_event == nullptr ||
         image_index >= g_xr_hud_fence_values.size()) {
@@ -26326,13 +26359,25 @@ bool create_openxr_swapchains() {
             "Cinema anchored stereo projection unavailable; mono quad bootstrap retained");
     }
 
-    if (FAILED(g_d3d12_device->CreateCommandAllocator(
-            D3D12_COMMAND_LIST_TYPE_DIRECT,
-            IID_PPV_ARGS(&g_xr_command_allocator))) ||
-        FAILED(g_d3d12_device->CreateCommandList(
+    // [FIX:XR-ALLOCATOR-PIPELINING 2/4] One command list is still enough: a
+    // list may be reset onto another allocator immediately after submission.
+    // Only the allocators have to be rotated.
+    for (auto*& allocator : g_xr_command_allocators) {
+        if (FAILED(g_d3d12_device->CreateCommandAllocator(
+                D3D12_COMMAND_LIST_TYPE_DIRECT,
+                IID_PPV_ARGS(&allocator)))) {
+            log_line("OpenXR failed to create D3D12 clear resources");
+            return false;
+        }
+    }
+    g_xr_command_allocator_index = 0;
+    for (auto& fence_value : g_xr_command_allocator_fences) {
+        fence_value = 0;
+    }
+    if (FAILED(g_d3d12_device->CreateCommandList(
             0,
             D3D12_COMMAND_LIST_TYPE_DIRECT,
-            g_xr_command_allocator,
+            g_xr_command_allocators[0],
             nullptr,
             IID_PPV_ARGS(&g_xr_command_list))) ||
         FAILED(g_xr_command_list->Close()) ||
@@ -26345,7 +26390,8 @@ bool create_openxr_swapchains() {
     g_xr_fence_event = CreateEventA(nullptr, FALSE, FALSE, nullptr);
     g_xr_views.assign(2, {XR_TYPE_VIEW});
     g_xr_resources_ready = true;
-    log_line("OpenXR stereo swapchains ready stable_single_allocator=1");
+    log_line("OpenXR stereo swapchains ready rotating_allocators=%zu",
+        kXrCommandAllocatorCount);
     return true;
 }
 
@@ -28272,13 +28318,24 @@ void render_openxr_test_frame(
         bool acquired{};
         bool command_list_recording{};
 
-        // [FIX:OPENXR-STABLE-PACING 1/2] Apply only V579's validated queue
-        // boundary to the clean V737 renderer. No returned-control-scene,
-        // final-composite or later diagnostic change is present in this build.
-        wait_for_xr_gpu();
-        // Readback copies recorded by the previous XR frame are complete at
-        // this queue boundary. Mapping here avoids racing the GPU immediately
-        // after ExecuteCommandLists.
+        // [FIX:OPENXR-STABLE-PACING 1/2] V579's queue boundary used to drain
+        // the whole queue here on every frame, which stopped the CPU from
+        // preparing frame N+1 while the GPU was still rendering frame N and
+        // cost roughly the GPU frame time per frame. The allocator reset
+        // below is now covered by its own fence, so keep the hard boundary
+        // only for the case that still needs it: mapping a scheduled
+        // diagnostic readback must not race the GPU writing it.
+        const bool stereo_luma_readback_pending =
+            g_stereo_luma_scheduled.load() && !g_stereo_luma_logged.load();
+        const bool startup_luma_readback_pending =
+            g_startup_backbuffer_luma_scheduled.load(
+                std::memory_order_acquire) &&
+            !g_startup_backbuffer_luma_logged.load(
+                std::memory_order_acquire) &&
+            g_startup_backbuffer_luma_readback != nullptr;
+        if (stereo_luma_readback_pending || startup_luma_readback_pending) {
+            wait_for_xr_gpu();
+        }
         log_stereo_luminance_readback();
         log_startup_backbuffer_luminance();
         if (g_loading_video_readback_rearm_requested.exchange(
@@ -28291,10 +28348,15 @@ void render_openxr_test_frame(
                 "offsets=0,15,30,60,90,120,160,200",
                 static_cast<unsigned long long>(current_present));
         }
-        if (g_xr_command_allocator == nullptr ||
-            FAILED(g_xr_command_allocator->Reset()) ||
+        g_xr_command_allocator_index =
+            (g_xr_command_allocator_index + 1) % kXrCommandAllocatorCount;
+        auto* xr_command_allocator =
+            g_xr_command_allocators[g_xr_command_allocator_index];
+        if (xr_command_allocator == nullptr ||
+            !wait_for_xr_command_allocator(g_xr_command_allocator_index) ||
+            FAILED(xr_command_allocator->Reset()) ||
             FAILED(g_xr_command_list->Reset(
-                g_xr_command_allocator, nullptr))) {
+                xr_command_allocator, nullptr))) {
             submitted = false;
         } else {
             command_list_recording = true;
@@ -29639,8 +29701,20 @@ void render_openxr_test_frame(
             if (SUCCEEDED(g_xr_command_list->Close())) {
                 ID3D12CommandList* lists[] = {g_xr_command_list};
                 g_command_queue->ExecuteCommandLists(1, lists);
-                // [FIX:OPENXR-STABLE-PACING 2/2] The next frame drains this
-                // submission before reusing the single allocator.
+                // [FIX:XR-ALLOCATOR-PIPELINING 4/4] Remember which submission
+                // this allocator belongs to. The frame that comes back round
+                // to it waits for exactly this value and nothing else, so the
+                // CPU keeps running while earlier frames finish on the GPU.
+                const uint64_t submission = ++g_xr_fence_value;
+                if (SUCCEEDED(g_command_queue->Signal(g_xr_fence, submission))) {
+                    g_xr_command_allocator_fences[g_xr_command_allocator_index] =
+                        submission;
+                } else {
+                    // Without a usable fence value the next reuse of this
+                    // allocator must not assume the GPU is done with it.
+                    wait_for_xr_gpu();
+                    g_xr_command_allocator_fences[g_xr_command_allocator_index] = 0;
+                }
             } else {
                 submitted = false;
                 log_taau_trace_line(
