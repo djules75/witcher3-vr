@@ -8153,23 +8153,42 @@ void STDMETHODCALLTYPE hook_set_compute_root_signature(
     g_set_compute_root_signature(command_list, root_signature);
 }
 
+// [PERF:AIM-CROSSHAIR-HOT-PATH 1/1] Every DrawInstanced and
+// DrawIndexedInstanced reaches this probe, so it has to stay nearly free for
+// ordinary scene geometry. lookup_pipeline_info() takes the global
+// g_reverse_mutex; paying that per draw serialized REDengine's parallel
+// render workers against each other and made the cost scale directly with
+// how many draws the scene submits, which is why a full horizon cost far
+// more CPU than a downward view. The crosshair is one 6-element,
+// single-instance quad, so test that shape first and only consult PSO
+// metadata for the few draws that can still match.
+//
+// The retired `strstr(source, "Indexed") == nullptr` guard was inert rather
+// than selective: both call sites pass lowercase literals ("draw-cbv" and
+// "draw-indexed-cbv") and strstr is case-sensitive, so it never matched and
+// the condition was always true. Dropping it preserves the existing
+// behavior of accepting both draw kinds; do not "repair" the casing here
+// without first confirming which kind actually submits the crosshair.
 void sample_aim_pso_probe(
     ID3D12GraphicsCommandList* command_list,
     const char* source,
     UINT element_count,
     UINT instance_count) {
-    const uint64_t present = g_present_count.load();
+    const bool crosshair_shape = element_count == 6 && instance_count == 1;
+    const bool probe_active = g_aim_pso_probe_active.load();
+    if (!crosshair_shape && !probe_active) {
+        return;
+    }
     auto* pipeline = load_command_list_pipeline(command_list);
-    if (pipeline != nullptr) {
+    if (crosshair_shape && pipeline != nullptr) {
         const auto pipeline_info = lookup_pipeline_info(pipeline);
-        if (source != nullptr && strstr(source, "Indexed") == nullptr &&
-            element_count == 6 && instance_count == 1 &&
-            pipeline_info.vs_hash == 0xA1EFA1FD7AF9F39Full &&
+        if (pipeline_info.vs_hash == 0xA1EFA1FD7AF9F39Full &&
             pipeline_info.ps_hash == 0x383D662D669D2C2Cull) {
-            g_aim_crosshair_last_present.store(present);
+            g_aim_crosshair_last_present.store(
+                g_present_count.load());
         }
     }
-    if (!g_aim_pso_probe_active.load()) {
+    if (!probe_active) {
         return;
     }
 
@@ -8181,6 +8200,7 @@ void sample_aim_pso_probe(
         ++g_aim_pso_probe_counts[key];
     }
 
+    const uint64_t present = g_present_count.load();
     if (present < g_aim_pso_probe_end_present.load() ||
         !g_aim_pso_probe_active.exchange(false)) {
         return;
@@ -15105,25 +15125,57 @@ void install_engine_scene_enqueue_probe() {
 
 bool wait_for_engine_pair_completion(uint64_t pair_id, uint64_t timeout_ms) {
     const auto wait_begin = GetTickCount64();
-    constexpr uint32_t kMaxCooperativeWaitIterations = 10'000'000;
-    uint32_t wait_iterations{};
     bool pair_complete{};
     bool pair_captured{};
     bool pair_accepted{};
-    while (GetTickCount64() - wait_begin < timeout_ms &&
-        wait_iterations++ < kMaxCooperativeWaitIterations) {
+    auto check_pair_signals = [&]() {
         pair_complete =
             g_engine_pair_completed_signal.load(std::memory_order_acquire) >= pair_id;
         pair_captured =
             g_engine_pair_captured_signal.load(std::memory_order_acquire) >= pair_id;
         pair_accepted = g_packed_accepted_pair_signal.load(std::memory_order_acquire) >= pair_id;
-        if (pair_complete || pair_captured || pair_accepted) {
+        return pair_complete || pair_captured || pair_accepted;
+    };
+
+    // [FIX:PRODUCER-BARRIER-SPIN 1/1] Pure-spin only for a short bounded
+    // window (~200us): REDengine's render worker can spin without yielding,
+    // so the fast/common case (near-instant completion) still resolves at
+    // PAUSE-instruction latency. Past that window the wait is genuinely long
+    // (a hitch), and holding a full logical core at boost clock for the rest
+    // of the up-to-64ms timeout is what was pinning AMD X3D parts against
+    // their PPT/TDC limits every frame. Once past the spin budget, give the
+    // core back via SwitchToThread()/Sleep(0) instead. Never Sleep(N>=1)
+    // here: nothing in this DLL raises the process timer resolution via
+    // timeBeginPeriod, so a real Sleep(1) rounds up to the ambient OS
+    // scheduler tick (commonly ~15.6ms), which quantizes this per-frame
+    // barrier to a de facto ~60fps ceiling independent of render settings.
+    // SwitchToThread()/Sleep(0) both return with zero delay when nothing
+    // else is ready to run, so they still give the core back with none of
+    // that risk.
+    static const long long kQpcFrequency = [] {
+        LARGE_INTEGER frequency{};
+        QueryPerformanceFrequency(&frequency);
+        return frequency.QuadPart;
+    }();
+    const long long spin_budget_ticks = kQpcFrequency / 5000; // ~200us
+    LARGE_INTEGER spin_start{};
+    QueryPerformanceCounter(&spin_start);
+    bool signaled = false;
+    while (!(signaled = check_pair_signals())) {
+        LARGE_INTEGER now{};
+        QueryPerformanceCounter(&now);
+        if (now.QuadPart - spin_start.QuadPart >= spin_budget_ticks) {
             break;
         }
-        // Do not enter the scheduler here. REDengine's render worker can spin
-        // without yielding, leaving this producer parked despite the deadline.
         YieldProcessor();
     }
+    while (!signaled && GetTickCount64() - wait_begin < timeout_ms) {
+        if (!SwitchToThread()) {
+            Sleep(0);
+        }
+        signaled = check_pair_signals();
+    }
+
     g_engine_pair_completion_mutex.lock();
     g_engine_pair_completion_masks.erase(pair_id);
     g_engine_pair_completion_mutex.unlock();
@@ -15785,18 +15837,26 @@ void install_engine_animation_frustum_hook() {
 
 int __fastcall hook_engine_frustum_aabb_test(void* frustum, const void* bounds) {
     const int result = g_engine_frustum_aabb_test(frustum, bounds);
-    const auto present = g_present_count.load(std::memory_order_relaxed);
-    const auto last_hmd_camera = g_engine_hmd_camera_last_present.load(
-        std::memory_order_relaxed);
-    const bool hmd_camera_recent = last_hmd_camera != UINT64_MAX &&
-        present >= last_hmd_camera && present - last_hmd_camera <= 8;
+    // [PERF:CULL-TEST-HOT-PATH 1/1] REDengine calls this once per candidate
+    // object per cull pass, and dual render repeats the pass for the second
+    // eye, so this is one of the hottest hooks in the process. The return
+    // address alone rejects every call site except the animated-component
+    // one, so settle the cheap config/state rejects first and only then read
+    // the per-frame counters, which other threads write every present.
     if (!g_config.engine_animated_component_visible ||
         _ReturnAddress() != g_engine_animated_component_visibility_return ||
         !g_config.hmd_freelook ||
         !g_hmd_pose_valid.load(std::memory_order_relaxed) ||
         g_engine_menu_state.load(std::memory_order_relaxed) != 0 ||
-        g_cinema_mode_active.load(std::memory_order_relaxed) ||
-        !hmd_camera_recent) {
+        g_cinema_mode_active.load(std::memory_order_relaxed)) {
+        return result;
+    }
+    const auto present = g_present_count.load(std::memory_order_relaxed);
+    const auto last_hmd_camera = g_engine_hmd_camera_last_present.load(
+        std::memory_order_relaxed);
+    const bool hmd_camera_recent = last_hmd_camera != UINT64_MAX &&
+        present >= last_hmd_camera && present - last_hmd_camera <= 8;
+    if (!hmd_camera_recent) {
         return result;
     }
 
