@@ -1423,6 +1423,31 @@ std::atomic<uint64_t> g_engine_pair_captured_signal{};
 std::atomic<uint64_t> g_engine_pair_wait_floor{};
 std::atomic<uint64_t> g_engine_pair_capture_floor{};
 std::atomic<uint64_t> g_engine_pair_retry_present{};
+// [FIX:PRODUCER-BARRIER-WAKE 1/8] wait_for_engine_pair_completion() has to
+// watch three independent signals (completed/captured/accepted), and
+// WaitOnAddress can only park on one address. This counter is the single
+// address every waiter parks on: any advance of any of the three bumps it,
+// and the woken waiter re-reads all three. Keep it 32-bit; WaitOnAddress
+// accepts 1/2/4/8-byte addresses and 4 is the cheapest to compare.
+std::atomic<uint32_t> g_engine_pair_signal_generation{};
+// Non-zero only while a producer is parked. It keeps the wake side free for
+// the overwhelmingly common case of nobody waiting: one relaxed-ish load
+// instead of a call into the kernel's wait-address hash.
+std::atomic<uint32_t> g_engine_pair_signal_waiters{};
+
+// [FIX:PRODUCER-BARRIER-WAKE 2/8] Call after any store that can make a
+// waiter's predicate true. The seq_cst on both the bump here and the waiter
+// registration is load-bearing, not decoration: notifier does
+// bump-then-read-waiters while waiter does register-then-read-generation, so
+// a single total order guarantees at least one side sees the other. Weaken
+// either and a producer can park microseconds before its pair completes and
+// then sleep out the whole timeout.
+void notify_engine_pair_signal() {
+    g_engine_pair_signal_generation.fetch_add(1, std::memory_order_seq_cst);
+    if (g_engine_pair_signal_waiters.load(std::memory_order_seq_cst) != 0) {
+        WakeByAddressAll(&g_engine_pair_signal_generation);
+    }
+}
 thread_local bool g_packed_capture_internal{};
 std::array<std::vector<uint8_t>, 16> g_engine_dual_scene_descriptors{};
 std::mutex g_engine_dual_frame_mutex{};
@@ -15018,6 +15043,7 @@ void __fastcall hook_engine_gameplay_frame_entry(void* frame_task) {
             auto& completion_mask = g_engine_pair_completion_masks[g_engine_render_pair_id];
             completion_mask = static_cast<uint8_t>(
                 completion_mask | (1u << static_cast<uint32_t>(g_engine_render_eye)));
+            bool completion_advanced = false;
             if (completion_mask == 0x3) {
                 auto completed = g_engine_pair_completed_signal.load(std::memory_order_relaxed);
                 while (completed < g_engine_render_pair_id &&
@@ -15025,8 +15051,15 @@ void __fastcall hook_engine_gameplay_frame_entry(void* frame_task) {
                         completed, g_engine_render_pair_id,
                         std::memory_order_release, std::memory_order_relaxed)) {
                 }
+                completion_advanced = true;
             }
             g_engine_pair_completion_mutex.unlock();
+            // [FIX:PRODUCER-BARRIER-WAKE 4/8] Wake outside the mutex: the
+            // producer this releases immediately tries to take the same lock
+            // to erase its mask.
+            if (completion_advanced) {
+                notify_engine_pair_signal();
+            }
         }
         // Mode 3 needs the same completed-task identity queue as Mode 4, but
         // consumes it at each natural final PRESENT instead of synthesizing a
@@ -15196,15 +15229,7 @@ bool wait_for_engine_pair_completion(uint64_t pair_id, uint64_t timeout_ms) {
     // PAUSE-instruction latency. Past that window the wait is genuinely long
     // (a hitch), and holding a full logical core at boost clock for the rest
     // of the up-to-64ms timeout is what was pinning AMD X3D parts against
-    // their PPT/TDC limits every frame. Once past the spin budget, give the
-    // core back via SwitchToThread()/Sleep(0) instead. Never Sleep(N>=1)
-    // here: nothing in this DLL raises the process timer resolution via
-    // timeBeginPeriod, so a real Sleep(1) rounds up to the ambient OS
-    // scheduler tick (commonly ~15.6ms), which quantizes this per-frame
-    // barrier to a de facto ~60fps ceiling independent of render settings.
-    // SwitchToThread()/Sleep(0) both return with zero delay when nothing
-    // else is ready to run, so they still give the core back with none of
-    // that risk.
+    // their PPT/TDC limits every frame.
     static const long long kQpcFrequency = [] {
         LARGE_INTEGER frequency{};
         QueryPerformanceFrequency(&frequency);
@@ -15222,11 +15247,49 @@ bool wait_for_engine_pair_completion(uint64_t pair_id, uint64_t timeout_ms) {
         }
         YieldProcessor();
     }
-    while (!signaled && GetTickCount64() - wait_begin < timeout_ms) {
-        if (!SwitchToThread()) {
-            Sleep(0);
+
+    // [FIX:PRODUCER-BARRIER-WAKE 3/8] Past the spin budget, park on the
+    // signal generation instead of yield-polling. This replaces a
+    // SwitchToThread()/Sleep(0) loop that was the likely cause of the
+    // access violation at the render queue pump's task-state CAS: those two
+    // calls only yield to threads the scheduler already considers runnable
+    // on this core, so with REDengine's worker pool spinning, a producer
+    // could stay unscheduled long enough to burn the whole 64ms deadline.
+    // The caller at hook_engine_render_scene_setup() discards the result and
+    // walks on, and the floor advances below then abandon a pair the render
+    // worker may still be consuming, so a missed deadline is a
+    // use-after-free and not merely a late frame.
+    //
+    // WaitOnAddress gives up the core like the yield loop did, but the
+    // consumer wakes it directly, so wake latency no longer depends on the
+    // scheduler deciding to re-run a yielded thread against busy cores.
+    // Sleep(N>=1) is still deliberately avoided anywhere in this function:
+    // nothing in this DLL raises the process timer resolution via
+    // timeBeginPeriod, so a real Sleep(1) rounds up to the ambient scheduler
+    // tick (commonly ~15.6ms) and would quantize this per-frame barrier to a
+    // de facto ~60fps ceiling. WaitOnAddress has no such granularity floor:
+    // its timeout is only a backstop and the normal exit is the wake.
+    if (!signaled) {
+        g_engine_pair_signal_waiters.fetch_add(1, std::memory_order_seq_cst);
+        while (!signaled) {
+            // Read the generation before re-checking, so a bump landing
+            // between the check and the park makes WaitOnAddress return
+            // immediately rather than sleep on an already-stale value.
+            uint32_t observed =
+                g_engine_pair_signal_generation.load(std::memory_order_seq_cst);
+            signaled = check_pair_signals();
+            if (signaled) {
+                break;
+            }
+            const auto elapsed = GetTickCount64() - wait_begin;
+            if (elapsed >= timeout_ms) {
+                break;
+            }
+            WaitOnAddress(&g_engine_pair_signal_generation, &observed,
+                sizeof(observed), static_cast<DWORD>(timeout_ms - elapsed));
+            signaled = check_pair_signals();
         }
-        signaled = check_pair_signals();
+        g_engine_pair_signal_waiters.fetch_sub(1, std::memory_order_seq_cst);
     }
 
     g_engine_pair_completion_mutex.lock();
@@ -15285,15 +15348,24 @@ void mark_engine_pair_output_captured(uint64_t pair_id, uint32_t eye) {
         pair_id < g_engine_pair_capture_floor.load(std::memory_order_relaxed)) {
         return;
     }
-    std::scoped_lock lock{g_engine_pair_capture_mutex};
-    auto& capture_mask = g_engine_pair_capture_masks[pair_id];
-    capture_mask = static_cast<uint8_t>(capture_mask | (1u << eye));
-    if (capture_mask == 0x3) {
-        auto captured = g_engine_pair_captured_signal.load(std::memory_order_relaxed);
-        while (captured < pair_id &&
-            !g_engine_pair_captured_signal.compare_exchange_weak(
-                captured, pair_id, std::memory_order_release, std::memory_order_relaxed)) {
+    bool capture_advanced = false;
+    {
+        std::scoped_lock lock{g_engine_pair_capture_mutex};
+        auto& capture_mask = g_engine_pair_capture_masks[pair_id];
+        capture_mask = static_cast<uint8_t>(capture_mask | (1u << eye));
+        if (capture_mask == 0x3) {
+            auto captured = g_engine_pair_captured_signal.load(std::memory_order_relaxed);
+            while (captured < pair_id &&
+                !g_engine_pair_captured_signal.compare_exchange_weak(
+                    captured, pair_id, std::memory_order_release, std::memory_order_relaxed)) {
+            }
+            capture_advanced = true;
         }
+    }
+    // [FIX:PRODUCER-BARRIER-WAKE 5/8] Outside the scoped_lock for the same
+    // reason as the completion signal: the waiter wants this mutex next.
+    if (capture_advanced) {
+        notify_engine_pair_signal();
     }
 }
 
@@ -21317,6 +21389,11 @@ void apply_engine_dual_render_transition(bool enabled, const char* source) {
     g_packed_accepted_pair_signal.store(0, std::memory_order_release);
     g_engine_pair_completed_signal.store(0, std::memory_order_release);
     g_engine_pair_captured_signal.store(0, std::memory_order_release);
+    // [FIX:PRODUCER-BARRIER-WAKE 8/8] Resetting the signals to 0 cannot
+    // satisfy a waiter, but a producer parked across this teardown would
+    // otherwise sit until its deadline. Wake it so it re-reads and unwinds
+    // now.
+    notify_engine_pair_signal();
     g_packed_last_accepted_present = UINT64_MAX;
     g_openxr_last_projection_submit_present = UINT64_MAX;
     g_packed_runtime_ready.store(false, std::memory_order_relaxed);
@@ -27038,6 +27115,11 @@ bool ensure_stereo_eye_cache(const D3D12_RESOURCE_DESC& source_desc) {
     g_packed_accepted_pair_signal.store(0, std::memory_order_release);
     g_engine_pair_completed_signal.store(0, std::memory_order_release);
     g_engine_pair_captured_signal.store(0, std::memory_order_release);
+    // [FIX:PRODUCER-BARRIER-WAKE 8/8] Resetting the signals to 0 cannot
+    // satisfy a waiter, but a producer parked across this teardown would
+    // otherwise sit until its deadline. Wake it so it re-reads and unwinds
+    // now.
+    notify_engine_pair_signal();
     g_packed_last_accepted_present = UINT64_MAX;
     g_openxr_last_projection_submit_present = UINT64_MAX;
     g_packed_runtime_ready.store(false, std::memory_order_relaxed);
@@ -27542,6 +27624,8 @@ bool update_packed_eye_cache() {
     g_packed_present_cache_valid = true;
     g_packed_accepted_pair_id = accepted_pair;
     g_packed_accepted_pair_signal.store(accepted_pair, std::memory_order_release);
+    // [FIX:PRODUCER-BARRIER-WAKE 6/8]
+    notify_engine_pair_signal();
     g_packed_last_accepted_present = g_present_count.load(std::memory_order_relaxed);
     g_packed_runtime_ready.store(true, std::memory_order_relaxed);
     g_packed_eye_version[0] = accepted_pair;
@@ -27684,6 +27768,8 @@ bool update_packed_eye_cache() {
     g_packed_present_cache_valid = true;
     g_packed_accepted_pair_id = accepted_pair;
     g_packed_accepted_pair_signal.store(accepted_pair, std::memory_order_release);
+    // [FIX:PRODUCER-BARRIER-WAKE 7/8]
+    notify_engine_pair_signal();
     g_packed_eye_version[0] = accepted_pair;
     g_packed_eye_version[1] = accepted_pair;
     return true;
